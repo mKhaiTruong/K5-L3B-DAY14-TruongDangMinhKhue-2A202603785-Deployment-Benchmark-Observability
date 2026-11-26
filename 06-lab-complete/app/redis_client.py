@@ -6,13 +6,14 @@ Kết nối Redis dùng chung cho rate limiter và cost guard.
   • Timeout ngắn để /ready trả 503 nhanh khi Redis chết, thay vì treo
 """
 import redis
+
 from app.config import settings
 
 r = redis.Redis.from_url(
-  settings.redis_url,
-  decode_responses=True,     # trả về str thay vì bytes
-  socket_connect_timeout=1,  # tối đa 1s để mở kết nối
-  socket_timeout=1,          # tối đa 1s chờ mỗi lệnh
+    settings.redis_url,
+    decode_responses=True,     # trả về str thay vì bytes
+    socket_connect_timeout=1,  # tối đa 1s để mở kết nối
+    socket_timeout=1,          # tối đa 1s chờ mỗi lệnh
 )
 
 

@@ -5,17 +5,23 @@ Rate limiting (tiêu chí 7) — sliding window trên Redis sorted set.
   • Vượt giới hạn → HTTP 429 kèm header Retry-After
   • State nằm trong Redis: mọi worker / instance dùng chung, còn nguyên sau khi restart
 """
-import hashlib, time, uuid
+import hashlib
+import time
+import uuid
 
 from fastapi import HTTPException
+
 from app.config import settings
 from app.redis_client import r
 
 WINDOW_SECONDS = 60
 
+
 def _bucket_key(api_key: str) -> str:
+    """Tạo tên key Redis cho một API key (băm SHA-256 để không lưu key thật trong Redis)."""
     digest = hashlib.sha256(api_key.encode()).hexdigest()[:16]
     return f"ratelimit:{digest}"
+
 
 def check_rate_limit(key: str) -> None:
     """Chặn request nếu API key đã vượt giới hạn trong 60 giây gần nhất.
@@ -31,23 +37,20 @@ def check_rate_limit(key: str) -> None:
         HTTPException: 429 kèm header ``Retry-After`` khi vượt
             ``RATE_LIMIT_PER_MINUTE`` request / 60 giây.
     """
-    limit  = settings.rate_limit_per_minute
+    limit = settings.rate_limit_per_minute
     bucket = _bucket_key(key)
     now = time.time()
-
     member = f"{now}-{uuid.uuid4().hex}"  # duy nhất, kể cả 2 request cùng thời điểm
 
-    pipe = r.pipeline()  
-    pipe.zremrangebyscore(bucket, 0, now - WINDOW_SECONDS)    # bỏ request cũ hơn 60s
+    pipe = r.pipeline()  # mặc định transaction=True → MULTI ... EXEC
+    pipe.zremrangebyscore(bucket, 0, now - WINDOW_SECONDS)  # bỏ request cũ hơn 60s
     pipe.zadd(bucket, {member: now})                          # ghi request này
     pipe.zcard(bucket)                                        # đếm số request trong cửa sổ
     pipe.expire(bucket, WINDOW_SECONDS)                       # key tự xóa khi không dùng nữa
     _, _, count, _ = pipe.execute()
 
-
     if count > limit:
-        r.zrem(bucket, member)
-
+        r.zrem(bucket, member)  # request bị chặn không tính vào lượt
         oldest = r.zrange(bucket, 0, 0, withscores=True)
         retry_after = int(oldest[0][1] + WINDOW_SECONDS - now) + 1 if oldest else WINDOW_SECONDS
         raise HTTPException(
