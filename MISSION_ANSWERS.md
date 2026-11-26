@@ -221,6 +221,40 @@ Header `Server: nginx` và các security header cho thấy request đi qua Nginx
 
 ---
 
+## Part 3: Cloud Deployment
+
+Lớp K5 deploy chính agent Part 6 (`06-lab-complete/`), chi tiết trong [DEPLOYMENT.md](DEPLOYMENT.md).
+
+### Exercise 3.1: Railway deployment
+
+- **URL:** https://agent-production-218f5aad.up.railway.app
+- **Screenshot:** [dashboard](screenshots/dashboard.png), [running](screenshots/running.png), [test](screenshots/test.png)
+- **Các bước:** `railway init --name day14-agent` → `railway add --database redis` → tạo service `agent` với biến `AGENT_API_KEY` (ngẫu nhiên), `REDIS_URL=${{Redis.REDIS_URL}}`, `ENVIRONMENT=production`, `RATE_LIMIT_PER_MINUTE=10`, `DAILY_BUDGET_USD=1.0` → `railway up --service agent` (Railway build từ `Dockerfile`, healthcheck `/health`) → `railway domain`.
+- **4 lệnh tự kiểm:** `/health` 200, `/ready` 200 (`{"ready":true,"redis":"ok"}`), `/ask` không key 401, có key 200.
+- **Quan sát:** log JSON của app được Railway tự tách thành các trường (`event="request" path="/health" status=200 ms=1.7`). Railway CLI 5.75 cảnh báo `railway.toml` (Config as Code) đã deprecated, file hiện có còn dùng được tới 2026-12-01; giữ nguyên vì script chấm kiểm tra `railway.toml`.
+
+### Nền tảng còn lại: so sánh `railway.toml` với `render.yaml`
+
+File: `06-lab-complete/railway.toml`, `06-lab-complete/render.yaml`
+
+| | `railway.toml` | `render.yaml` |
+|---|---|---|
+| Phạm vi | Cấu hình build/deploy của **một service** | **Blueprint** mô tả cả hạ tầng: web service + Key Value (Redis) |
+| Build | `builder = "DOCKERFILE"`, `dockerfilePath` | `runtime: docker`, `rootDir: 06-lab-complete`, `dockerfilePath`, `dockerContext` (tính từ `rootDir`) |
+| Healthcheck | `healthcheckPath = "/health"`, `healthcheckTimeout` | `healthCheckPath: /health` |
+| Redis | Không khai báo trong file; tạo bằng `railway add --database redis` | Khai báo luôn `type: keyvalue` (bắt buộc `ipAllowList`) |
+| Biến môi trường / secret | Không có trong file; đặt trên dashboard/CLI, `REDIS_URL` dùng biến tham chiếu `${{Redis.REDIS_URL}}` | Khai báo trong file: `AGENT_API_KEY` dùng `generateValue: true` (Render tự sinh), `REDIS_URL` lấy từ `fromService`, biến thường ghi `value` |
+| Restart | `restartPolicyType = "ON_FAILURE"`, `restartPolicyMaxRetries` | Render tự quản lý |
+| Định dạng | TOML | YAML |
+
+**Vì sao khác nhau:** Railway coi file config là cấu hình cho từng service, còn hạ tầng (database, biến, liên kết giữa service) tạo bằng dashboard/CLI. Render Blueprint theo kiểu Infrastructure as Code: một file mô tả toàn bộ service, database và biến, nên tạo lại được cả hệ thống từ repo. Cả hai đều không ghi giá trị secret thật vào file. `render.yaml` chưa deploy thật; khi dùng cần đặt Blueprint path là `06-lab-complete/render.yaml` vì Render mặc định tìm file ở gốc repo.
+
+### Exercise 3.3: Cloud Run (đọc `cloudbuild.yaml`, `service.yaml`)
+
+Pipeline Cloud Build chạy 4 bước nối tiếp nhau (mỗi bước `waitFor` bước trước): **test** (`python:3.11-slim`, cài requirements + pytest, chạy `pytest tests/`; test fail thì dừng) → **build** image Docker gắn 2 tag `$COMMIT_SHA` và `latest`, dùng `--cache-from latest` để tận dụng layer cache → **push** cả hai tag lên `gcr.io/$PROJECT_ID/ai-agent` → **deploy** bằng `gcloud run deploy` image theo `$COMMIT_SHA` lên region `asia-southeast1` (public, 1–10 instance, 512Mi/1 CPU, timeout 60s, `ENVIRONMENT=production`, `OPENAI_API_KEY` lấy từ Secret Manager). `service.yaml` mô tả cùng service theo kiểu Knative: `minScale: 1` để tránh cold start, `maxScale: 10`, `containerConcurrency: 80`, secret `AGENT_API_KEY`/`OPENAI_API_KEY` lấy từ Secret Manager, `livenessProbe` gọi `/health` và `startupProbe` gọi `/ready`.
+
+---
+
 ## Part 4: API Security
 
 ### Exercise 4.1: API Key authentication
@@ -541,3 +575,4 @@ Test: `06-lab-complete/tests/` có 28 test pytest (config, Redis client, auth, r
 | Part 4 | Tự đọc code và trả lời 4.1–4.4 trước, rồi nhờ Claude Code chấm và bổ sung; nhờ chạy test 401/403/200/429 | Bổ sung: 403 khi sai key, JWT là ký chứ không mã hoá, sliding window log, các lỗi trong `cost_guard.py` | Đối chiếu số dòng trong `app.py`, `auth.py`, `rate_limiter.py`, `cost_guard.py`; output curl lấy từ lần chạy thật, token đã che |
 | Part 5 | Tự đọc `lifespan`, `_memory_store` và hỏi về sticky session, race condition, Redis chết thì sao; nhờ Claude Code giải thích, chạy test SIGTERM, stack 3 instance, `test_stateless.py`, thử tắt 1 instance | Bảng 4 việc khi shutdown, cách Redis giữ state, 2 lỗi (race condition, `turn` lệch 1), failover chậm do timeout 60s | Đối chiếu số dòng trong `develop/app.py`, `production/app.py`, `nginx.conf`; mọi output lấy từ lần chạy thật trên máy mình |
 | Part 6 | Nhờ Claude Code đọc yêu cầu và script chấm (không sửa), đưa code từng file trong `app/` để tự copy-paste; nhờ viết Dockerfile, compose, `.dockerignore`, `.env.example`, `railway.toml`, `render.yaml` và test pytest | Code 6 file `app/*.py` kèm giải thích, file hạ tầng, 28 test | Tự paste và tự sửa lỗi (vd typo `HTTPExeption` làm app không import được, phát hiện nhờ test); chạy pytest và `check_production_ready.py` bản đầy đủ tới `PASS 12/12`; kiểm tra container chạy bằng user non-root, uvicorn là PID 1, `docker stop` tắt trong 1.2s |
+| Part 3 | Nhờ Claude Code chạy Railway CLI (tạo project, Redis, biến môi trường, `railway up`, domain), viết `DEPLOYMENT.md`, so sánh `railway.toml`/`render.yaml`, tóm tắt pipeline Cloud Run; nhờ tra tài liệu Render Blueprint | Agent chạy trên Railway, bảng so sánh, mô tả pipeline | Tự chạy lại 4 lệnh curl trong PowerShell (200/200/401/200) và chụp 3 ảnh; đối chiếu `cloudbuild.yaml`, `service.yaml` |
