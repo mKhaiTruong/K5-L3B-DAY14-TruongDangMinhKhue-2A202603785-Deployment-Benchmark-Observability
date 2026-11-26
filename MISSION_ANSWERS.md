@@ -334,6 +334,159 @@ Rate limit bảo vệ **tốc độ** (chống spam, quá tải), cost guard b�
 
 ---
 
+## Part 5: Scaling & Reliability
+
+### Exercise 5.1: Health checks
+
+File: `05-scaling-reliability/develop/app.py`
+
+| Endpoint | Câu hỏi nó trả lời | Khi fail thì |
+|---|---|---|
+| `GET /health` (dòng 104–144) | **Liveness:** process còn sống không? | Nền tảng **restart** container |
+| `GET /ready` (dòng 147–168) | **Readiness:** sẵn sàng nhận traffic chưa? | Load balancer **ngừng gửi request** vào instance này (không restart) |
+
+- `/ready` trả 503 khi `_is_ready = False`: trước khi startup xong (dòng 49) và từ lúc bắt đầu shutdown (dòng 55).
+- `/health` chỉ kiểm tra RAM; RAM > 90% thì trả `"degraded"` nhưng vẫn là 200. Liveness không nên fail vì lý do bên ngoài process, nếu không nền tảng sẽ restart liên tục mà không giải quyết được gì.
+- Bản này `/ready` không kiểm tra Redis/DB; bản production (`production/app.py` dòng 208–215) có `_redis.ping()` và trả 503 khi mất Redis.
+
+```text
+$ curl -i http://localhost:8000/health
+HTTP/1.1 200 OK
+{"status":"ok","uptime_seconds":4.5,"version":"1.0.0","environment":"development","timestamp":"2026-11-26T08:28:23.428132+00:00","checks":{"memory":{"status":"ok","used_percent":5.4}}}
+
+$ curl -i http://localhost:8000/ready
+HTTP/1.1 200 OK
+{"ready":true,"in_flight_requests":1}
+```
+
+(`in_flight_requests: 1` là chính request `/ready` đang hỏi, do middleware đếm cả nó.)
+
+### Exercise 5.2: Graceful shutdown
+
+Nhận SIGTERM thì phải làm 4 việc. Trong `develop/app.py` không có dòng nào viết rõ cả 4 việc, vì phần lớn do uvicorn làm:
+
+| Việc | Ai làm | Ở đâu |
+|---|---|---|
+| 1. Ngừng nhận request mới | uvicorn đóng socket nghe | Thêm: `_is_ready = False` (dòng 55) để `/ready` trả 503 |
+| 2. Xử lý xong request đang chạy | uvicorn chờ tối đa 30 giây | `timeout_graceful_shutdown=30` (dòng 198) |
+| 3. Đóng kết nối | uvicorn đóng kết nối HTTP; đóng DB/Redis là việc của app, đặt sau `yield` trong `lifespan` | dòng 54–66 (bản này chỉ ghi log) |
+| 4. Thoát | uvicorn kết thúc sau lifespan shutdown, exit code 0 | — |
+
+- `lifespan` (dòng 41–66) là async context manager: code trước `yield` chạy một lần khi process khởi động, `yield` là quãng app phục vụ request, code sau `yield` chạy khi server được lệnh tắt. Chạy 1 lần cho mỗi process (mỗi worker), không chạy lại cho mỗi request.
+- `handle_sigterm` (dòng 175–187) chỉ ghi log. uvicorn tạm giữ SIGTERM để tự tắt êm, tắt xong mới trả lại và phát lại tín hiệu, nên log của handler này xuất hiện **sau cùng**. Việc dọn dẹp quan trọng nên đặt sau `yield` trong `lifespan`, không đặt trong signal handler.
+
+Test: gửi `POST /ask?question=Long%20task`, 30 ms sau gửi `kill -TERM` vào server.
+
+```text
+[curl] HTTP 200, time 2.913144s          <- request đang chạy vẫn hoàn thành
+server exit code: 0
+request mới sau khi tắt: không kết nối được
+
+INFO:     Shutting down                                 <- 1. nhận SIGTERM, ngừng nhận request mới
+INFO:     127.0.0.1:42726 - "POST /ask?question=Long%20task HTTP/1.1" 200 OK   <- 2. request đang chạy vẫn xong
+INFO:     Waiting for application shutdown.             <- 3. chạy code sau yield
+... INFO 🔄 Graceful shutdown initiated...
+... INFO ✅ Shutdown complete
+INFO:     Application shutdown complete.
+INFO:     Finished server process [3039]                <- 4. thoát
+... INFO Received signal 15 — uvicorn will handle graceful shutdown
+```
+
+Dòng `Shutting down` đứng trước dòng `POST /ask ... 200 OK`: uvicorn đã nhận lệnh tắt nhưng vẫn chờ request đó xong. Vòng chờ `_in_flight_requests` trong `lifespan` (dòng 61–64) không in dòng `Waiting for ...` nào, vì tới lúc đó uvicorn đã chờ xong; vòng chờ này thừa (và còn dùng `time.sleep` chặn event loop).
+
+### Exercise 5.3: Stateless design
+
+File: `05-scaling-reliability/production/app.py`
+
+- **Anti-pattern:** `_memory_store: dict = {}` (dòng 44), state nằm trong RAM của từng instance. Vấn đề chính không chỉ là restart mất dữ liệu, mà là khi chạy nhiều instance: request 1 rơi vào A nên history chỉ có ở A; request 2 được Nginx chia sang B, B không có history đó nên "quên" cuộc trò chuyện.
+- **Cách làm stateless:** mỗi session là một key `session:<session_id>` trong Redis (JSON `{"history": [...]}`), ghi bằng `setex` với TTL 1 giờ (dòng 59–65), đọc bằng `get` (dòng 68–73). Client gửi kèm `session_id` mỗi request; instance nào nhận cũng tra Redis ra đủ history. Không có biến nào giữ state giữa các request, nên instance nào cũng phục vụ được mọi session.
+- **Vì sao không dùng sticky session** (load balancer luôn gửi một user về cùng instance): instance chết thì mất session, tải bị lệch, scale/deploy làm xáo trộn bảng gán.
+- **Redis cũng là điểm yếu (single point of failure):**
+  - Redis chết lúc đang chạy: `/chat` lỗi 500, `/ready` trả 503 (dòng 210–213) nên load balancer ngừng gửi request; mọi instance cùng 503 → cả dịch vụ ngừng. Cần Redis có replica/failover (Sentinel, managed Redis).
+  - Redis không có lúc khởi động: app lặng lẽ chuyển sang `_memory_store` (dòng 42–44), chỉ ghi log `In-memory ⚠️`, nên mất stateless mà không báo lỗi. Nên fail rõ ràng (không khởi động hoặc `/ready` trả 503) thay vì âm thầm chuyển sang RAM.
+- **Lỗi tìm thấy khi đọc code:**
+  - Race condition: `append_to_history` (dòng 76–91) đọc → sửa → ghi đè cả danh sách. Hai request cùng session tới hai instance gần như cùng lúc thì bản ghi sau đè mất message của bản trước. Sửa bằng lệnh atomic của Redis: `RPUSH` + `LTRIM` trên Redis list, đọc bằng `LRANGE`.
+  - `turn` bị lệch 1: `history` đọc lại sau khi đã thêm câu hỏi hiện tại, rồi còn `+ 1`, nên lượt đầu báo `turn: 2` (đã xác nhận ở Exercise 5.4). Sửa: bỏ `+ 1`, hoặc lưu bộ đếm riêng bằng `HINCRBY` (O(1), atomic, vẫn đúng khi history bị cắt còn 20 message).
+
+### Exercise 5.4: Load balancing
+
+```text
+$ cd 05-scaling-reliability/production && touch .env.local
+$ docker compose -p k5-day14-scaling up -d --build --scale agent=3
+k5-day14-scaling-agent-1  Up 28 seconds (healthy)
+k5-day14-scaling-agent-2  Up 27 seconds (healthy)
+k5-day14-scaling-agent-3  Up 28 seconds (healthy)
+k5-day14-scaling-nginx-1  Up 27 seconds
+k5-day14-scaling-redis-1  Up 39 seconds (healthy)
+```
+
+10 request `POST http://localhost:8080/chat`:
+
+```text
+req 1: 200 upstream=172.22.0.3:8000 served_by=instance-3a7b76 storage=redis turn=2
+req 2: 200 upstream=172.22.0.5:8000 served_by=instance-6c18fb storage=redis turn=2
+req 3: 200 upstream=172.22.0.4:8000 served_by=instance-c9c9f5 storage=redis turn=2
+req 4: 200 upstream=172.22.0.3:8000 served_by=instance-3a7b76 storage=redis turn=2
+req 5: 200 upstream=172.22.0.5:8000 served_by=instance-6c18fb storage=redis turn=2
+req 6: 200 upstream=172.22.0.4:8000 served_by=instance-c9c9f5 storage=redis turn=2
+req 7: 200 upstream=172.22.0.3:8000 served_by=instance-3a7b76 storage=redis turn=2
+req 8: 200 upstream=172.22.0.5:8000 served_by=instance-6c18fb storage=redis turn=2
+req 9: 200 upstream=172.22.0.4:8000 served_by=instance-c9c9f5 storage=redis turn=2
+req 10: 200 upstream=172.22.0.3:8000 served_by=instance-3a7b76 storage=redis turn=2
+```
+
+- 3 instance được start, cả 3 log `✅ Connected to Redis`, `Storage: Redis ✅`.
+- Nginx chia round-robin đều đặn (.3 → .5 → .4 → ...), tỉ lệ 4/3/3; `docker compose -p k5-day14-scaling logs agent` cũng cho thấy mỗi agent nhận 3–4 request `POST /chat`.
+- Cách Nginx thấy 3 instance: `upstream` chỉ khai báo `server agent:8000`, DNS nội bộ của Docker trả về 3 IP cho tên `agent`. Nginx chỉ resolve lúc khởi động, nên scale thêm sau khi Nginx đã chạy thì phải restart Nginx.
+- Mọi request trong log agent đến từ `172.22.0.6` (IP của Nginx), nên `nginx.conf` gửi kèm `X-Real-IP`.
+
+**Thử tắt 1 instance** (`docker stop k5-day14-scaling-agent-1`, IP `172.22.0.4`) rồi gửi 6 request (curl `-m 15`):
+
+```text
+req 1: 200 upstream=172.22.0.5:8000 served_by=instance-6c18fb
+req 2: (không có response sau 15s)
+req 3: 200 upstream=172.22.0.3:8000 served_by=instance-3a7b76
+req 4: 200 upstream=172.22.0.5:8000 served_by=instance-6c18fb
+req 5: (không có response sau 15s)
+req 6: 200 upstream=172.22.0.3:8000 served_by=instance-3a7b76
+```
+
+- Traffic vẫn tới 2 instance còn sống, nhưng các request đến lượt instance đã chết bị treo: Nginx vẫn gửi vào IP `.4`, và `proxy_next_upstream error timeout` chỉ chuyển sang instance khác sau khi kết nối timeout (mặc định `proxy_connect_timeout` 60s). Nginx chỉ đánh dấu `.4` hỏng trong `fail_timeout` mặc định 10s nên request 5 lại dính.
+- Failover có nhưng chậm. Sửa: đặt `proxy_connect_timeout 2s;` và chỉnh `max_fails` / `fail_timeout`. Trên production, orchestrator dùng readiness probe để bỏ instance khỏi danh sách nhận traffic trước khi request bị gửi vào.
+
+### Exercise 5.5: Test stateless
+
+```text
+$ python test_stateless.py
+Session ID: 171c711d-cd79-45ce-9c0f-90c8227b63be
+
+Request 1: [instance-6c18fb]   Q: What is Docker?
+Request 2: [instance-c9c9f5]   Q: Why do we need containers?
+Request 3: [instance-3a7b76]   Q: What is Kubernetes?
+Request 4: [instance-6c18fb]   Q: How does load balancing work?
+Request 5: [instance-c9c9f5]   Q: What is Redis used for?
+
+Total requests: 5
+Instances used: {'instance-6c18fb', 'instance-3a7b76', 'instance-c9c9f5'}
+✅ All requests served despite different instances!
+
+--- Conversation History ---
+Total messages: 10
+  [user]: What is Docker?...
+  [assistant]: Container là cách đóng gói app để chạy ở mọi nơi. Build once...
+  ...
+  [user]: What is Redis used for?...
+  [assistant]: Agent đang hoạt động tốt! (mock response) Hỏi thêm câu hỏi đ...
+
+✅ Session history preserved across all instances via Redis!
+
+$ docker compose -p k5-day14-scaling down
+```
+
+**Giải thích:** 5 câu cùng một `session_id` được Nginx chia cho cả 3 instance, nhưng history đọc lại đủ 10 message (5 user + 5 assistant) đúng thứ tự. Mỗi instance đều đọc/ghi cùng key `session:<id>` trong Redis, không giữ gì trong RAM của mình, nên request rơi vào instance nào cũng tiếp tục được cuộc trò chuyện. Script không tự tắt instance nào; phần tắt instance đã thử riêng ở Exercise 5.4.
+
+---
+
 ## AI log
 
 | Part | Hỏi AI gì | Nhận được gì | Tự sửa / tự kiểm tra thế nào |
@@ -341,3 +494,4 @@ Rate limit bảo vệ **tốc độ** (chống spam, quá tải), cost guard b�
 | Part 1 | Dùng Claude Code đọc `develop/app.py`, `production/app.py`, `config.py`; tìm anti-pattern và soạn bảng so sánh | Danh sách 9 anti-pattern kèm số dòng, bảng so sánh, giải thích vì sao log JSON của bản production không hiện | Đối chiếu từng số dòng trong code; tự chạy cả 2 bản và gọi curl, các output ở trên lấy từ lần chạy thật |
 | Part 2 | Dùng Claude Code giải thích Dockerfile develop/production, multi-stage, compose + Nginx; build image, chạy stack và đo dung lượng | Câu trả lời Exercise 2.1, 2.3, sơ đồ stack, cách tính % giảm | Số MB lấy từ `docker images` / `docker image inspect` trên máy mình; tự đối chiếu số dòng trong Dockerfile, `docker-compose.yml`, `nginx.conf`; các output curl lấy từ lần chạy thật |
 | Part 4 | Tự đọc code và trả lời 4.1–4.4 trước, rồi nhờ Claude Code chấm và bổ sung; nhờ chạy test 401/403/200/429 | Bổ sung: 403 khi sai key, JWT là ký chứ không mã hoá, sliding window log, các lỗi trong `cost_guard.py` | Đối chiếu số dòng trong `app.py`, `auth.py`, `rate_limiter.py`, `cost_guard.py`; output curl lấy từ lần chạy thật, token đã che |
+| Part 5 | Tự đọc `lifespan`, `_memory_store` và hỏi về sticky session, race condition, Redis chết thì sao; nhờ Claude Code giải thích, chạy test SIGTERM, stack 3 instance, `test_stateless.py`, thử tắt 1 instance | Bảng 4 việc khi shutdown, cách Redis giữ state, 2 lỗi (race condition, `turn` lệch 1), failover chậm do timeout 60s | Đối chiếu số dòng trong `develop/app.py`, `production/app.py`, `nginx.conf`; mọi output lấy từ lần chạy thật trên máy mình |
