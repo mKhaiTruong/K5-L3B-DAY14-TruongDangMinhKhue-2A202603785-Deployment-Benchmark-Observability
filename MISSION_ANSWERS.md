@@ -221,9 +221,123 @@ Header `Server: nginx` và các security header cho thấy request đi qua Nginx
 
 ---
 
+## Part 4: API Security
+
+### Exercise 4.1: API Key authentication
+
+File: `04-api-gateway/develop/app.py`
+
+- **Key được check ở đâu:** trong hàm `verify_api_key` (dòng 39–54), đọc header `X-API-Key` qua `APIKeyHeader(name="X-API-Key", auto_error=False)` (dòng 36). Hàm được gắn vào endpoint bằng dependency injection: `_key: str = Depends(verify_api_key)` (dòng 70), nên FastAPI tự chạy nó trước khi vào `/ask`. Muốn bảo vệ thêm endpoint khác chỉ cần thêm `Depends(...)`.
+- **Sai key thì sao:** raise `HTTPException`. Thiếu key (`if not api_key`, dòng 44) → **401**; sai key (`if api_key != API_KEY`, dòng 49) → **403**.
+- **Rotate key:** key đọc từ biến môi trường `AGENT_API_KEY` (dòng 35), nên rotate = đổi giá trị biến rồi restart app (`os.getenv` chỉ chạy lúc khởi động), không phải sửa code. Trên Railway/Render: sửa biến trong dashboard, nền tảng tự deploy lại. Muốn không làm gián đoạn client thì cho key cũ và key mới cùng hợp lệ một thời gian rồi mới bỏ key cũ.
+- **Anti-pattern:** dòng 91–92 in API key ra log lúc startup.
+
+Test (`AGENT_API_KEY=secret-key-123 python app.py`):
+
+```text
+$ curl -i -X POST http://localhost:8000/ask -H "Content-Type: application/json" -d '{"question": "Hello"}'
+HTTP/1.1 401 Unauthorized
+{"detail":"Missing API key. Include header: X-API-Key: <your-key>"}
+
+$ curl -i -X POST http://localhost:8000/ask -H "X-API-Key: wrong-key" -H "Content-Type: application/json" -d '{"question": "Hello"}'
+HTTP/1.1 403 Forbidden
+{"detail":"Invalid API key."}
+
+$ curl -i -X POST http://localhost:8000/ask -H "X-API-Key: ***" -H "Content-Type: application/json" -d '{"question": "Hello"}'
+HTTP/1.1 200 OK
+{"question":"Hello","answer":"Đây là câu trả lời từ AI agent (mock). Trong production, đây sẽ là response từ OpenAI/Anthropic."}
+```
+
+### Exercise 4.2: JWT authentication
+
+File: `04-api-gateway/production/auth.py`
+
+- **Luồng JWT:**
+  1. `POST /auth/token` với username/password → `authenticate_user` (dòng 70–75) so với `DEMO_USERS`; sai → 401.
+  2. `create_token` (dòng 35–43) tạo payload `sub` (username), `role`, `iat` (thời điểm cấp), `exp` (hết hạn sau 60 phút), rồi **ký** bằng `SECRET_KEY` với HS256. Payload không bị mã hoá (chỉ base64, ai cũng đọc được), chữ ký chỉ đảm bảo payload không bị sửa.
+  3. Client gửi `Authorization: Bearer <token>`. `verify_token` (dòng 46–67) gọi `jwt.decode`: tính lại chữ ký và kiểm tra `exp`. Server không lưu token nào (stateless), không cần tra DB mỗi request.
+  4. Thiếu token → 401; token hết hạn → 401; token bị sửa hoặc sai chữ ký → 403.
+- **Anti-pattern:** `JWT_SECRET` có giá trị mặc định ghi cứng (dòng 22), quên đặt env thì ai đọc code cũng ký được token admin; mật khẩu demo để dạng plain text (dòng 27–30), thực tế phải lưu hash (bcrypt) trong DB.
+
+Test (tài khoản `student` / `demo123`, token đã che):
+
+```text
+$ curl -i -X POST http://localhost:8000/auth/token -H "Content-Type: application/json" -d '{"username":"student","password":"wrong"}'
+HTTP/1.1 401 Unauthorized
+{"detail":"Invalid credentials"}
+
+$ curl -s -X POST http://localhost:8000/auth/token -H "Content-Type: application/json" -d '{"username":"student","password":"demo123"}'
+{"access_token":"eyJhbGciO…<redacted>","token_type":"bearer","expires_in_minutes":60,...}
+
+$ curl -i -X POST http://localhost:8000/ask -H "Content-Type: application/json" -d '{"question":"Hello"}'
+HTTP/1.1 401 Unauthorized
+{"detail":"Authentication required. Include: Authorization: Bearer <token>"}
+
+$ curl -i -X POST http://localhost:8000/ask -H "Authorization: Bearer abc.def.ghi" -H "Content-Type: application/json" -d '{"question":"Hello"}'
+HTTP/1.1 403 Forbidden
+{"detail":"Invalid token."}
+```
+
+### Exercise 4.3: Rate limiting
+
+File: `04-api-gateway/production/rate_limiter.py`
+
+- **Algorithm:** sliding window. Mỗi user có một `deque` chứa timestamp các request (dòng 27). Mỗi lần check, `popleft()` bỏ các timestamp đã quá 60 giây (dòng 39–40, FIFO), rồi đếm số còn lại. Vì lưu từng timestamp nên chính xác hơn là *sliding window log* (docstring ghi "counter").
+- **Chặn thế nào:** `remaining = max_requests - len(window)` (dòng 42); `if len(window) >= self.max_requests` (dòng 45, tương đương `remaining <= 0`) → 429 kèm header `Retry-After` tính từ timestamp cũ nhất. Kiểm tra trước, `append` sau (dòng 65), nên request bị chặn không bị tính vào lượt.
+- **Limit:** user 10 req/phút, admin 100 req/phút (dòng 86–87).
+- **Admin bypass:** admin không bỏ qua hẳn mà dùng limiter riêng có mức cao hơn: `limiter = rate_limiter_admin if role == "admin" else rate_limiter_user` (`app.py` dòng 141), `role` lấy từ payload JWT.
+- **Hạn chế:** state nằm trong RAM; restart là mất, chạy nhiều instance thì mỗi bản đếm riêng (3 instance → user được 30 req/phút). Production cần Redis.
+
+Test: vòng lặp 20 request với token của `student`:
+
+```text
+request 1: 200 ... "usage":{"requests_remaining":9, ...}
+...
+request 10: 200 ... "usage":{"requests_remaining":0, ...}
+
+request 11:
+HTTP/1.1 429 Too Many Requests
+x-ratelimit-limit: 10
+x-ratelimit-remaining: 0
+x-ratelimit-reset: 1795681462
+retry-after: 55
+{"detail":{"error":"Rate limit exceeded","limit":10,"window_seconds":60,"retry_after_seconds":55}}
+
+request 12–20: 429 (retry_after_seconds giảm dần 55 → 51)
+```
+
+### Exercise 4.4: Cost guard
+
+File: `04-api-gateway/production/cost_guard.py`
+
+- **Tính chi phí:** `input_tokens / 1000 × $0.00015 + output_tokens / 1000 × $0.0006` (dòng 20–21, 34–36); giá output đắt gấp 4 lần input.
+- **Hai lớp ngân sách:**
+  - Tổng toàn hệ thống vượt $10/ngày → **503** (dòng 68–73), cả dịch vụ tạm dừng.
+  - Một user vượt $1/ngày → **402** Payment Required (dòng 76–85).
+  - User dùng ≥ 80% → chỉ `logger.warning`, không chặn (dòng 88–91).
+- **Kiểm tra trước, ghi sau:** `check_budget` chạy trước khi gọi LLM, `record_usage` chạy sau (`app.py` dòng 145, 153), vì trước khi gọi chưa biết số token output. Hệ quả: request cuối có thể vượt ngân sách một chút; truyền thêm chi phí ước tính vào `check_budget` (như lời giải trong `CODE_LAB.md`) sẽ chặn sớm hơn.
+- **Reset theo ngày không cần cron:** `_get_record` (dòng 53–58) so `record.day` với ngày hiện tại, khác ngày thì tạo record mới.
+- **Lỗi tìm thấy:**
+  - `_global_today` (dòng 50) không bao giờ được so sánh lại, nên `_global_cost` không reset: chạm $10 một lần thì 503 mãi tới khi restart.
+  - `time.strftime` dùng giờ máy nhưng response ghi `"resets_at": "midnight UTC"`.
+  - `app.py` trả `"budget_remaining_usd": usage.total_cost_usd`, tức là số đã tiêu chứ không phải số còn lại.
+  - Giá token và ngân sách ghi cứng trong code: không phải lỗi bảo mật (không phải secret) nhưng khó bảo trì, nên đọc từ config/env.
+- **Bản dùng Redis (theo đề):** key `budget:<user_id>:<YYYY-MM>`, đọc số đã tiêu, nếu `current + estimated_cost > 10` thì trả False (→ 402), ngược lại `INCRBYFLOAT` cộng chi phí và `EXPIRE` khoảng 32 ngày để key tự xoá sang tháng mới. State nằm trong Redis nên nhiều instance dùng chung và không mất khi restart.
+
+Usage sau 10 request (`GET /me/usage`):
+
+```text
+{"user_id":"student","date":"2026-11-26","requests":10,"input_tokens":40,"output_tokens":304,"cost_usd":0.000188,"budget_usd":1.0,"budget_remaining_usd":0.999812,"budget_used_pct":0.0}
+```
+
+Rate limit bảo vệ **tốc độ** (chống spam, quá tải), cost guard bảo vệ **tiền** (chặn khi tổng chi phí vượt ngân sách, kể cả khi gọi chậm). Cần cả hai: một user gọi đều 10 req/phút suốt ngày vẫn qua rate limit nhưng có thể làm cháy ngân sách.
+
+---
+
 ## AI log
 
 | Part | Hỏi AI gì | Nhận được gì | Tự sửa / tự kiểm tra thế nào |
 |---|---|---|---|
 | Part 1 | Dùng Claude Code đọc `develop/app.py`, `production/app.py`, `config.py`; tìm anti-pattern và soạn bảng so sánh | Danh sách 9 anti-pattern kèm số dòng, bảng so sánh, giải thích vì sao log JSON của bản production không hiện | Đối chiếu từng số dòng trong code; tự chạy cả 2 bản và gọi curl, các output ở trên lấy từ lần chạy thật |
 | Part 2 | Dùng Claude Code giải thích Dockerfile develop/production, multi-stage, compose + Nginx; build image, chạy stack và đo dung lượng | Câu trả lời Exercise 2.1, 2.3, sơ đồ stack, cách tính % giảm | Số MB lấy từ `docker images` / `docker image inspect` trên máy mình; tự đối chiếu số dòng trong Dockerfile, `docker-compose.yml`, `nginx.conf`; các output curl lấy từ lần chạy thật |
+| Part 4 | Tự đọc code và trả lời 4.1–4.4 trước, rồi nhờ Claude Code chấm và bổ sung; nhờ chạy test 401/403/200/429 | Bổ sung: 403 khi sai key, JWT là ký chứ không mã hoá, sliding window log, các lỗi trong `cost_guard.py` | Đối chiếu số dòng trong `app.py`, `auth.py`, `rate_limiter.py`, `cost_guard.py`; output curl lấy từ lần chạy thật, token đã che |
