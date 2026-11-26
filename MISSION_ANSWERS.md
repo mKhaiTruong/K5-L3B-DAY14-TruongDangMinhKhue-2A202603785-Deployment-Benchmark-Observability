@@ -104,8 +104,126 @@ Gửi SIGTERM (`pkill -TERM -f "python app.py"`): uvicorn ghi log `Shutting down
 
 ---
 
+## Part 2: Docker
+
+### Exercise 2.1: Dockerfile questions
+
+File: `02-docker/develop/Dockerfile`
+
+1. **Base image:** `python:3.11` (dòng 8), bản Python full (khoảng 1 GB), có sẵn compiler, git và nhiều thư viện C.
+2. **Working directory:** `/app` (dòng 11). Các lệnh `COPY`, `RUN`, `CMD` phía sau chạy tương đối từ thư mục này.
+3. **Vì sao `COPY requirements.txt` trước:** để tận dụng layer cache. Mỗi lệnh tạo một layer, và khi build lại Docker chỉ build lại từ layer đầu tiên có thay đổi. `requirements.txt` hiếm khi đổi, còn code đổi thường xuyên, nên đặt `COPY requirements.txt` + `pip install` trước `COPY app.py` thì sửa code không phải cài lại dependencies.
+4. **`CMD` và `ENTRYPOINT`:** `CMD` là lệnh mặc định, bị thay hẳn khi truyền lệnh khác lúc `docker run` (vd `docker run my-agent:develop bash`). `ENTRYPOINT` là lệnh cố định: tham số của `docker run` được nối vào sau nó, chỉ thay được bằng `--entrypoint`. Hay dùng kết hợp: `ENTRYPOINT ["python"]` + `CMD ["app.py"]`.
+
+Ghi chú: build context là gốc repo (`.`), nên Docker dùng `.dockerignore` ở gốc repo (có loại trừ `.venv/`, `.env`); file `02-docker/develop/.dockerignore` không có tác dụng với lệnh build này.
+
+### Exercise 2.2: Build và run
+
+```text
+$ docker build -f 02-docker/develop/Dockerfile -t my-agent:develop .
+$ docker run -d --rm --name cp2-develop -p 8000:8000 my-agent:develop
+
+$ curl -i -X POST "http://localhost:8000/ask?question=What%20is%20Docker"
+HTTP/1.1 200 OK
+{"answer":"Container là cách đóng gói app để chạy ở mọi nơi. Build once, run anywhere!"}
+
+$ curl -i http://localhost:8000/health
+HTTP/1.1 200 OK
+{"status":"ok","uptime_seconds":2.3,"container":true}
+
+$ docker exec cp2-develop whoami
+root
+```
+
+- Bản develop nhận `question` qua query string; gửi JSON body (lệnh trong `CODE_LAB.md`) trả 422.
+- Debug container: `docker logs cp2-develop` xem log uvicorn, `docker exec cp2-develop whoami` chạy lệnh bên trong container.
+- Vấn đề: không có `USER` nên app chạy bằng `root` (build cũng cảnh báo `Running pip as the 'root' user`).
+- Log ghi request đến từ `172.17.0.1`: gateway của mạng `bridge` mặc định. `-p 8000:8000` chuyển tiếp cổng host vào container, nên app phải bind `0.0.0.0`.
+
+### Exercise 2.3: Multi-stage build và image size
+
+File: `02-docker/production/Dockerfile`
+
+- **Stage 1 (`builder`, dòng 16–29):** từ `python:3.11-slim`, cài `gcc`, `libpq-dev`, rồi `pip install --user` toàn bộ dependencies vào `/root/.local`. Image này không dùng để deploy.
+- **Stage 2 (`runtime`, dòng 36–72):** từ một `python:3.11-slim` mới, tạo user `appuser` (non-root), `COPY --from=builder /root/.local` sang, copy `main.py` + `utils/`, `USER appuser`, khai báo `HEALTHCHECK` gọi `/health`, chạy `uvicorn ... --workers 2`.
+- **Vì sao nhỏ hơn:**
+  1. Base `python:3.11-slim` thay cho `python:3.11` full (đây là phần giảm nhiều nhất).
+  2. Công cụ build (`gcc`, header file) chỉ nằm ở stage 1 và bị bỏ lại; stage 2 chỉ nhận những gì được `COPY --from=builder`.
+  3. Dọn cache trong cùng layer: `rm -rf /var/lib/apt/lists/*`, `pip --no-cache-dir`.
+- Ghi chú: `fastapi` và `uvicorn` có sẵn wheel nên `gcc` thực ra không cần ở bài này; multi-stage có tác dụng rõ hơn khi có package phải compile.
+
+Số đo (`docker images`, `docker image inspect -f '{{.Size}}'`):
+
+| Image | `docker images` | Bytes |
+|---|---|---|
+| `my-agent:develop` | 1.15 GB | 1,154,311,927 |
+| `my-agent:advanced` | 163 MB | 162,882,434 |
+
+- **Giảm:** (1,154,311,927 − 162,882,434) / 1,154,311,927 × 100 = **85.9%** (image production bằng khoảng 1/7 image develop).
+- Mức giảm lớn hơn 50–70% vì bản develop dùng base full `python:3.11`, không phải `slim`.
+
+### Exercise 2.4: Docker Compose stack
+
+File: `02-docker/production/docker-compose.yml`, `nginx/nginx.conf`
+
+```text
+  Client ──▶ host :80
+               │
+  ┌────────────┼──────── network "internal" (bridge) ─────────────┐
+  │            ▼                                                   │
+  │   nginx (nginx:alpine)                                         │
+  │     │  proxy_pass http://agent_backend → agent:8000            │
+  │     ▼                                                          │
+  │   agent (build từ Dockerfile, target runtime)                  │
+  │     ├── REDIS_URL  = redis://redis:6379/0  ──▶ redis  :6379    │
+  │     └── QDRANT_URL = http://qdrant:6333    ──▶ qdrant :6333    │
+  │                                                                │
+  │   volumes: redis_data, qdrant_data                             │
+  └────────────────────────────────────────────────────────────────┘
+```
+
+- **Services được start:** `nginx` (reverse proxy), `agent` (FastAPI), `redis` (cache/session/rate limit), `qdrant` (vector DB cho RAG).
+- **Cách giao tiếp:** cùng network `internal`; Docker có DNS nội bộ nên các service gọi nhau bằng tên service (`agent:8000`, `redis:6379`). Chỉ `nginx` publish cổng ra host (`80:80`); `agent` không có `ports:` nên bên ngoài chỉ vào được qua Nginx.
+- **Thứ tự khởi động:** `agent` có `depends_on` với `condition: service_healthy`, nên chờ `redis` và `qdrant` healthy mới start; `nginx` start sau `agent`.
+- **Nginx bật:** reverse proxy, rate limit 10 req/s theo IP (`limit_req`, trả 429), security headers, `server_tokens off`, timeout 60s. Không có HTTPS dù có map cổng 443 (không có `listen 443 ssl`).
+- **Ghi chú:** comment ghi "2 replicas" nhưng file không cấu hình replicas (chỉ 1 agent); `main.py` không kết nối Redis/Qdrant, các URL chỉ minh hoạ kiến trúc.
+
+Chạy (cần `touch .env.local` trước):
+
+```text
+$ docker compose -p k5-day14-docker up -d --build
+$ docker compose -p k5-day14-docker ps
+agent   Up 35 seconds (healthy)
+nginx   Up 35 seconds
+qdrant  Up 45 seconds (healthy)
+redis   Up 45 seconds (healthy)
+
+$ curl -i http://localhost/health
+HTTP/1.1 200 OK
+Server: nginx
+X-Frame-Options: DENY
+X-Content-Type-Options: nosniff
+X-XSS-Protection: 1; mode=block
+{"status":"ok","uptime_seconds":30.7,"version":"2.0.0","timestamp":"2026-11-26T08:02:04.187670"}
+
+$ curl -i -X POST http://localhost/ask -H "Content-Type: application/json" -d '{"question": "Explain microservices"}'
+HTTP/1.1 200 OK
+Server: nginx
+{"answer":"Đây là câu trả lời từ AI agent (mock). Trong production, đây sẽ là response từ OpenAI/Anthropic."}
+
+$ curl -m 3 http://localhost:8000/health
+(không kết nối được: agent không publish cổng, chỉ vào được qua Nginx)
+
+$ docker compose -p k5-day14-docker down
+```
+
+Header `Server: nginx` và các security header cho thấy request đi qua Nginx trước khi tới agent.
+
+---
+
 ## AI log
 
 | Part | Hỏi AI gì | Nhận được gì | Tự sửa / tự kiểm tra thế nào |
 |---|---|---|---|
 | Part 1 | Dùng Claude Code đọc `develop/app.py`, `production/app.py`, `config.py`; tìm anti-pattern và soạn bảng so sánh | Danh sách 9 anti-pattern kèm số dòng, bảng so sánh, giải thích vì sao log JSON của bản production không hiện | Đối chiếu từng số dòng trong code; tự chạy cả 2 bản và gọi curl, các output ở trên lấy từ lần chạy thật |
+| Part 2 | Dùng Claude Code giải thích Dockerfile develop/production, multi-stage, compose + Nginx; build image, chạy stack và đo dung lượng | Câu trả lời Exercise 2.1, 2.3, sơ đồ stack, cách tính % giảm | Số MB lấy từ `docker images` / `docker image inspect` trên máy mình; tự đối chiếu số dòng trong Dockerfile, `docker-compose.yml`, `nginx.conf`; các output curl lấy từ lần chạy thật |
