@@ -75,6 +75,10 @@ KNOWLEDGE_BASE: list[tuple[list[str], str]] = [
     (["12-factor", "12 factor", "biến môi trường", "config"],
      "12-Factor App yêu cầu lưu config trong biến môi trường (environment variables), không hardcode "
      "secret trong code, giúp cùng một image chạy được ở dev, staging và production."),
+    (["jwt", "api key", "xác thực"],
+     "API key là chuỗi bí mật tĩnh, gửi qua header và chỉ bị vô hiệu khi thu hồi thủ công. "
+     "JWT là token có chữ ký số (HMAC/RSA), chứa claims như user và quyền, có thời điểm hết hạn (exp); "
+     "server chỉ cần kiểm tra chữ ký là xác thực được mà không phải tra database."),
     (["rate limit", "429"],
      "Rate limiting giới hạn số request mỗi client trong một cửa sổ thời gian, ví dụ 10 req/phút. "
      "Vượt giới hạn thì trả HTTP 429 Too Many Requests kèm header Retry-After."),
@@ -84,6 +88,9 @@ KNOWLEDGE_BASE: list[tuple[list[str], str]] = [
     (["load balancer", "nginx", "round-robin"],
      "Load balancer như Nginx phân phối request tới nhiều instance theo round-robin, "
      "và bỏ qua instance không healthy."),
+    (["hpa", "kubernetes", "autoscal"],
+     "Kubernetes HPA (Horizontal Pod Autoscaler) tự tăng giảm số pod dựa trên CPU, memory "
+     "hoặc custom metrics (vd request/giây, độ dài queue) so với ngưỡng mục tiêu."),
     (["p95", "p99", "percentile", "tail latency", "trung bình"],
      "Percentile p95 là ngưỡng mà 95% request nhanh hơn. Latency trung bình (average) che giấu "
      "tail latency, nên SLO thường đặt theo p95 hoặc p99."),
