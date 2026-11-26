@@ -483,7 +483,52 @@ Total messages: 10
 $ docker compose -p k5-day14-scaling down
 ```
 
-**Giải thích:** 5 câu cùng một `session_id` được Nginx chia cho cả 3 instance, nhưng history đọc lại đủ 10 message (5 user + 5 assistant) đúng thứ tự. Mỗi instance đều đọc/ghi cùng key `session:<id>` trong Redis, không giữ gì trong RAM của mình, nên request rơi vào instance nào cũng tiếp tục được cuộc trò chuyện. Script không tự tắt instance nào; phần tắt instance đã thử riêng ở Exercise 5.4.
+**Giải thích (5.5):** 5 câu cùng một `session_id` được Nginx chia cho cả 3 instance, nhưng history đọc lại đủ 10 message (5 user + 5 assistant) đúng thứ tự. Mỗi instance đều đọc/ghi cùng key `session:<id>` trong Redis, không giữ gì trong RAM của mình, nên request rơi vào instance nào cũng tiếp tục được cuộc trò chuyện. Script không tự tắt instance nào; phần tắt instance đã thử riêng ở Exercise 5.4.
+
+---
+
+## Part 6: Final Project
+
+Chạy trong `06-lab-complete/` (WSL2, `os.name == "posix"`, Docker 28.4.0): `python check_production_ready.py --redis-url redis://127.0.0.1:6390/0` (Redis tạm `redis:7-alpine`).
+
+```text
+================================================================
+  📋 Checklist Deliverable
+     ✅ Dockerfile (multi-stage, < 500 MB)
+     ✅ docker-compose.yml (agent + redis)
+     ✅ .dockerignore
+     ✅ Health check endpoint (GET /health)
+     ✅ Readiness endpoint (GET /ready)
+     ✅ API Key authentication
+     ✅ Rate limiting
+     ✅ Cost guard
+     ✅ Config từ environment variables
+     ✅ Structured logging
+     ✅ Graceful shutdown
+     ✅ Public URL ready (Railway / Render config)
+----------------------------------------------------------------
+  Result: 12/12 tiêu chí đạt · 43/43 checks passed
+  🎉 PASS 12/12 — PRODUCTION READY! Deploy nào!
+================================================================
+```
+
+Một số con số từ lần chạy: image 183 MB, build 22s; 429 sau đúng 5 request (`RATE_LIMIT_PER_MINUTE=5`) và restart agent vẫn 429 (state trong Redis); Redis mất kết nối → `/ready` 503, `/health` 200; budget 0.000001 USD → 402 ở request thứ 1; SIGTERM lúc đang có request → request vẫn 200, exit code 0; `docker stop` → exit code 0 trong 1.2s; 17 dòng log JSON hợp lệ.
+
+**Thiết kế chính:**
+
+| File | Làm gì |
+|---|---|
+| `app/config.py` | Dataclass `Settings` đọc env bằng `default_factory`; `__post_init__` báo lỗi nếu production thiếu `AGENT_API_KEY` |
+| `app/redis_client.py` | Một client Redis dùng chung, không kết nối lúc import, timeout 1s; `redis_healthy()` cho `/ready` |
+| `app/auth.py` | `APIKeyHeader(auto_error=False)` + `secrets.compare_digest`; thiếu, sai hoặc server chưa đặt key → 401 |
+| `app/rate_limiter.py` | Sliding window bằng Redis sorted set (ZREMRANGEBYSCORE → ZADD → ZCARD → EXPIRE trong một transaction); vượt → 429 + `Retry-After`; tên key là hash của API key |
+| `app/cost_guard.py` | Tổng chi phí theo ngày UTC ở key `cost:daily:<YYYY-MM-DD>`, cộng bằng `INCRBYFLOAT` (atomic), TTL 2 ngày; vượt `DAILY_BUDGET_USD` → 402 |
+| `app/main.py` | `JsonFormatter` (mỗi dòng log một JSON, `force=True`), middleware log mỗi request (path, status, ms), `/health` không gọi Redis, `/ready` gọi Redis, `/ask` theo thứ tự 401 → 429 → 402 → LLM → ghi chi phí; Redis lỗi giữa chừng → 503, lỗi khác → 500 không lộ stack trace; `lifespan` đóng Redis khi tắt, không tự đăng ký signal handler |
+| `Dockerfile` | Multi-stage (venv ở builder), `python:3.11-slim`, user `app` non-root, `HEALTHCHECK` bằng `python -c`, `CMD ["sh","-c","exec uvicorn ... --port ${PORT:-8000} --workers 2"]` để vừa đọc `PORT` vừa để uvicorn là PID 1 |
+| `docker-compose.yml` | `agent` (build) + `redis:7-alpine` có healthcheck, `depends_on: condition: service_healthy`, Redis `--appendonly yes` + volume |
+| `railway.toml` / `render.yaml` | Railway: builder `DOCKERFILE`, `healthcheckPath = "/health"`; Render: web docker + Key Value, `AGENT_API_KEY` dùng `generateValue` |
+
+Test: `06-lab-complete/tests/` có 28 test pytest (config, Redis client, auth, rate limiter, cost guard, các endpoint, trường hợp Redis chết), chạy bằng `python -m pytest tests -q` với Redis test ở `TEST_REDIS_URL`.
 
 ---
 
@@ -495,3 +540,4 @@ $ docker compose -p k5-day14-scaling down
 | Part 2 | Dùng Claude Code giải thích Dockerfile develop/production, multi-stage, compose + Nginx; build image, chạy stack và đo dung lượng | Câu trả lời Exercise 2.1, 2.3, sơ đồ stack, cách tính % giảm | Số MB lấy từ `docker images` / `docker image inspect` trên máy mình; tự đối chiếu số dòng trong Dockerfile, `docker-compose.yml`, `nginx.conf`; các output curl lấy từ lần chạy thật |
 | Part 4 | Tự đọc code và trả lời 4.1–4.4 trước, rồi nhờ Claude Code chấm và bổ sung; nhờ chạy test 401/403/200/429 | Bổ sung: 403 khi sai key, JWT là ký chứ không mã hoá, sliding window log, các lỗi trong `cost_guard.py` | Đối chiếu số dòng trong `app.py`, `auth.py`, `rate_limiter.py`, `cost_guard.py`; output curl lấy từ lần chạy thật, token đã che |
 | Part 5 | Tự đọc `lifespan`, `_memory_store` và hỏi về sticky session, race condition, Redis chết thì sao; nhờ Claude Code giải thích, chạy test SIGTERM, stack 3 instance, `test_stateless.py`, thử tắt 1 instance | Bảng 4 việc khi shutdown, cách Redis giữ state, 2 lỗi (race condition, `turn` lệch 1), failover chậm do timeout 60s | Đối chiếu số dòng trong `develop/app.py`, `production/app.py`, `nginx.conf`; mọi output lấy từ lần chạy thật trên máy mình |
+| Part 6 | Nhờ Claude Code đọc yêu cầu và script chấm (không sửa), đưa code từng file trong `app/` để tự copy-paste; nhờ viết Dockerfile, compose, `.dockerignore`, `.env.example`, `railway.toml`, `render.yaml` và test pytest | Code 6 file `app/*.py` kèm giải thích, file hạ tầng, 28 test | Tự paste và tự sửa lỗi (vd typo `HTTPExeption` làm app không import được, phát hiện nhờ test); chạy pytest và `check_production_ready.py` bản đầy đủ tới `PASS 12/12`; kiểm tra container chạy bằng user non-root, uvicorn là PID 1, `docker stop` tắt trong 1.2s |

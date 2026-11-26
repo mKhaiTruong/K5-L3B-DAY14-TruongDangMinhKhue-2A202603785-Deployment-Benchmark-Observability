@@ -1,15 +1,28 @@
 """
 Kết nối Redis dùng chung cho rate limiter và cost guard.
 
-Yêu cầu:
   • Đọc REDIS_URL từ config
-  • App vẫn phải KHỞI ĐỘNG ĐƯỢC khi Redis chưa sẵn sàng (đừng ping Redis lúc import)
-  • redis_healthy() dùng cho GET /ready: Redis không kết nối được → False
+  • Tạo client nhưng KHÔNG kết nối lúc import: app vẫn khởi động được khi Redis chưa sẵn sàng
+  • Timeout ngắn để /ready trả 503 nhanh khi Redis chết, thay vì treo
 """
+import redis
+from app.config import settings
 
-r = None  # TODO: tạo client, vd redis.from_url(settings.redis_url, decode_responses=True)
+r = redis.Redis.from_url(
+  settings.redis_url,
+  decode_responses=True,     # trả về str thay vì bytes
+  socket_connect_timeout=1,  # tối đa 1s để mở kết nối
+  socket_timeout=1,          # tối đa 1s chờ mỗi lệnh
+)
 
 
 def redis_healthy() -> bool:
-    # TODO: ping Redis; lỗi kết nối → False
-    return False
+    """Kiểm tra Redis còn kết nối được không, dùng cho GET /ready.
+
+    Returns:
+        True nếu lệnh PING thành công; False nếu lỗi kết nối hoặc timeout.
+    """
+    try:
+        return bool(r.ping())
+    except redis.RedisError:
+        return False
